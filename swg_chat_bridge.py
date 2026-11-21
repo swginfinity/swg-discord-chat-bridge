@@ -144,12 +144,14 @@ def emoji_to_text(s: str) -> str:
 class SWGChatClient:
     """Async SWG client that connects to game server and manages chatroom."""
 
-    def __init__(self, cfg, log, on_chat, on_tell, on_server_status):
+    def __init__(self, cfg, log, on_chat, on_tell, on_server_status, on_server_disconnect=None):
         self.cfg = cfg
         self.log = log
         self.on_chat = on_chat
         self.on_tell = on_tell
         self.on_server_status = on_server_status
+        self.on_server_disconnect = on_server_disconnect
+        self._self_disconnect_at = 0.0  # monotonic time we last sent our OWN 0x0005
 
         # In-order delivery: default OFF. Enable per bot with "inOrderDelivery": true.
         # 10s of unfilled hole = ~16 of Core3's ~600ms resend cycles; generous on
@@ -479,6 +481,10 @@ class SWGChatClient:
 
     def _handle_Disconnect(self, pkt):
         self.log.warning(f"Disconnect from server: {pkt}")
+        # The server sends this when it shuts down (11-11..11-21: 2 of 2 live stops, 0 of 61 bot
+        # restarts). Ignore one landing right after we sent our own teardown.
+        if self.on_server_disconnect and time.monotonic() - self._self_disconnect_at > 5:
+            self.on_server_disconnect()
 
     # --- Send methods ---
 
@@ -611,6 +617,7 @@ class SWGChatClient:
                 # try/finally: a task cancellation during the 0.2s await must not
                 # skip the close and leak the socket (GLM-5.2 review, 2026-07-12).
                 try:
+                    self._self_disconnect_at = time.monotonic()
                     self._send_raw(self.protocol.encode_disconnect())
                     await asyncio.sleep(0.2)      # let the packet leave
                 except Exception:
@@ -735,6 +742,8 @@ class SWGChatClient:
                 self.fails += 1
                 self.log.warning(f"No data for 55s (fail #{self.fails})")
                 self.connected = False
+                if self.fails == 1 and self.on_server_disconnect:
+                    self.on_server_disconnect()  # link lost: arm the outage marker (crash/power loss sends no 0x0005)
                 if self.fails == 3:
                     self.on_server_status(False)
                 if self.fails >= 5:
@@ -874,6 +883,7 @@ class SWGChatClient:
         """Send clean disconnect to SWG server before stopping."""
         if self.transport:
             try:
+                self._self_disconnect_at = time.monotonic()
                 self._send_raw(self.protocol.encode_disconnect())
                 await asyncio.sleep(0.2)  # let packet go out
             except Exception:
@@ -930,12 +940,18 @@ class ChatBridge(discord.Client):
             on_chat=self._relay_chat,
             on_tell=self._relay_tell,
             on_server_status=self._relay_server_status,
+            on_server_disconnect=self._relay_server_disconnect,
         )
 
         self.chat_channel = None
         # Persisted across bot restarts so a restart can't forget we already announced
         # DOWN and then swallow the recovery UP. None = never recorded (genuine first start).
         self._status_state_file = os.path.join(STATE_DIR, f"{self.config_name}.status")
+        # "Outage pending" marker: the server said goodbye (Disconnect packet) but the DOWN
+        # (fails==3, ~3 min) has not fired yet. If the bot restarts inside that window (docker
+        # restart, host reboot -- 2026-11-21 live patch: both, so neither DOWN nor UP was
+        # posted), the next session's first connect announces UP instead of swallowing it.
+        self._outage_marker_file = os.path.join(STATE_DIR, f"{self.config_name}.outage")
         self._last_notified_status = self._load_status()
         # Gate DOWN announcements until we've confirmed connectivity at least once this
         # session: a fails==3 during our own (re)connect handshake can't be told apart from
@@ -1170,23 +1186,85 @@ class ChatBridge(discord.Client):
         except Exception as e:
             self.log.warning(f"Could not persist status state {self._status_state_file}: {e}")
 
+    # A marker older than this is ignored at first connect (an outage that long has long since been
+    # noticed; a leftover marker must not fire an UP days later).
+    OUTAGE_MARKER_MAX_AGE = 12 * 3600
+
+    def _relay_server_disconnect(self):
+        """Link lost (server Disconnect packet, or the first 55s of silence): persist an outage
+        marker, but only if this session had really connected and no DOWN is announced yet."""
+        if self._last_notified_status is not True or not self._connected_this_session:
+            return
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            tmp = self._outage_marker_file + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(str(time.time()))
+            os.replace(tmp, self._outage_marker_file)
+        except Exception as e:
+            self.log.warning(f"Could not write outage marker {self._outage_marker_file}: {e}")
+
+    def _take_outage_marker(self):
+        """Remove the outage marker. Returns its age in seconds, or None if there was none."""
+        try:
+            with open(self._outage_marker_file) as f:
+                written = float(f.read().strip() or 0)
+        except FileNotFoundError:
+            return None
+        except Exception:
+            written = 0.0  # unreadable: treat as stale
+        self._clear_outage_marker()
+        return max(0.0, time.time() - written)
+
+    def _clear_outage_marker(self):
+        """Remove the outage marker; returns True if one was present."""
+        try:
+            os.remove(self._outage_marker_file)
+            return True
+        except FileNotFoundError:
+            return False
+        except Exception as e:
+            self.log.warning(f"Could not clear outage marker {self._outage_marker_file}: {e}")
+            return False
+
     def _relay_server_status(self, is_up):
         """Called by SWG client on server up/down."""
+        first_connect = False
         if is_up:
             # A True status only arrives from a confirmed chatroom entry = real connectivity.
+            first_connect = not self._connected_this_session
             self._connected_this_session = True
         elif not self._connected_this_session:
             # Suppress a DOWN before our first successful connect this session — can't tell a
             # real server-down from our own stalled handshake. Don't touch persisted state.
             return
+        if is_up and self._last_notified_status is True:
+            # A marker means the server went away and no DOWN was posted. If this session
+            # started after it (bot restarted mid-outage), the recovery is real: announce UP.
+            # Within one session a short blip that never reached the DOWN stays silent.
+            if not self.notification_channel:
+                return  # nowhere to announce: keep the marker for a session that can
+            age = self._take_outage_marker()
+            if age is not None and first_connect:
+                if age <= self.OUTAGE_MARKER_MAX_AGE:
+                    self._send_status(True, f"first connect after a restart; link-loss marker {int(age)}s old, no DOWN was posted")
+                else:
+                    self.log.info(f"Ignoring a stale outage marker ({int(age)}s old) at first connect")
+            return
         if is_up == self._last_notified_status:
             return
         if self._last_notified_status is None:
+            self._clear_outage_marker()  # baseline reset: a leftover marker must not fire later
             self._last_notified_status = is_up
             self._save_status()
             return  # Don't fire UP or DOWN on first connect (bot restart, not server event)
         self._last_notified_status = is_up
         self._save_status()
+        if not is_up:
+            self._clear_outage_marker()  # the DOWN is posted; the normal UP will follow
+        self._send_status(is_up)
+
+    def _send_status(self, is_up, why=""):
         if self.notification_channel:
             server_name = self.swg_cfg.get('SWGServerName', 'Server')
             status = "UP!" if is_up else "DOWN!"
@@ -1194,7 +1272,7 @@ class ChatBridge(discord.Client):
                 self._send_to_discord(
                     self.notification_channel,
                     f"{self.notification_tag}The server {server_name} is {status}"))
-        self.log.info(f"Server {'UP' if is_up else 'DOWN'}")
+        self.log.info(f"Server {'UP' if is_up else 'DOWN'}" + (f" ({why})" if why else ""))
 
 
 # =============================================================================

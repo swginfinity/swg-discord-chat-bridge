@@ -344,6 +344,11 @@ SWG timeout (10s no packets)
   → reconnect with backoff (2s → 4s → 8s → ... → 60s max)
   → on 3rd consecutive fail: notify Discord "server DOWN"
   → on successful room join: reset backoff, notify "server UP" if was down
+  → state survives a bot/container restart (not a redeploy): /tmp/chatbridge_state/<bot>.status =
+    last announced UP/DOWN; <bot>.outage = "link lost, no DOWN posted yet" marker, written on the
+    server's Disconnect packet or the first 55s of silence. If the bot restarts before the DOWN fires
+    (e.g. apt restarts docker during a patch), its first connect afterwards posts the UP. Markers
+    older than 12h are ignored. Reset both files together.
 ```
 
 ### Message Format
@@ -413,7 +418,7 @@ Use `!fixchat` in Discord (admin only), or rename the config file away and back.
 Check that the bot's character is actually in the chatroom — use `!status` to verify the room ID is set. If room ID is `None`, the bot failed to join. Check SWG logs with `verboseSWGLogging: true`.
 
 **Q: Can the bot handle server restarts automatically?**
-Yes. When the SWG server goes down, the bot detects the timeout after 10 seconds, notifies Discord (if `NotificationChannel` is set), and reconnects with exponential backoff. When the server comes back, it logs in, joins the chatroom, and notifies Discord it's back up.
+Yes. When the SWG server goes down, the bot detects the timeout after 3 × 55 s of silence, notifies Discord (if `NotificationChannel` is set), and reconnects with exponential backoff. When the server comes back, it logs in, joins the chatroom, and notifies Discord it's back up.
 
 **Q: The bot is receiving game chat but not posting to Discord.**
 Check Discord permissions — the bot needs Send Messages permission in the chat channel. Also check `docker logs swg-chatbots` for Discord HTTP errors. The bot retries failed sends 3 times with increasing delays.
